@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#141428">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>Midnight Skewer</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #141428;
+      overscroll-behavior: none;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    body {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: fixed;
+      inset: 0;
+    }
+    #canvas {
+      display: block;
+      aspect-ratio: 1000 / 650;
+      width: min(100vw, calc(100vh * 1000 / 650));
+      height: min(100vh, calc(100vw * 650 / 1000));
+      width: min(100vw, calc(100dvh * 1000 / 650));
+      height: min(100dvh, calc(100vw * 650 / 1000));
+      touch-action: none;
+      -webkit-tap-highlight-color: transparent;
+      outline: none;
+    }
+    #status {
+      position: fixed;
+      color: #f6b44a;
+      font-family: monospace;
+      font-size: 16px;
+      text-align: center;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <div id="status">Loading Midnight Skewer...</div>
+  <canvas id="canvas" oncontextmenu="event.preventDefault()" tabindex="-1"></canvas>
+  <script>
+    var statusEl = document.getElementById('status');
+    var canvasEl = document.getElementById('canvas');
+
+    canvasEl.addEventListener('webglcontextlost', function (e) {
+      alert('WebGL context lost. Please reload the page.');
+      e.preventDefault();
+    }, false);
+
+    var Module = {
+      canvas: canvasEl,
+      onRuntimeInitialized: function () {
+        statusEl.style.display = 'none';
+      },
+      setStatus: function (text) {
+        if (!text || text === 'Running...') {
+          statusEl.style.display = 'none';
+        } else {
+          statusEl.textContent = text;
+        }
+      },
+      monitorRunDependencies: function (left) {
+        if (left === 0) statusEl.style.display = 'none';
+      }
+    };
+
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', function () {
+        navigator.serviceWorker.register('./sw.js').catch(function () {});
+      });
+    }
+  </script>
+  {{{ SCRIPT }}}
+</body>
+</html>
