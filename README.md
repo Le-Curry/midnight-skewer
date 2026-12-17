@@ -3,7 +3,7 @@
 A chaotic night-market stall survival game built in C++17 and Raylib.
 
 ## Download (Windows)
-- **[Download Midnight Skewer v1.0.0 (.zip)](https://github.com/Le-Curry/midnight-skewer/releases/download/v1.0.0/Midnight.Skewer_v1.0.0-Windows.zip)** — direct download for Windows
+- **[Download Midnight Skewer v* (.zip)](https://github.com/Le-Curry/midnight-skewer/releases/download/v1.0.0/Midnight.Skewer_v1.0.0-Windows.zip)** — direct download for Windows
 - **[Latest Release Page](https://github.com/Le-Curry/midnight-skewer/releases/latest)** — always links to the newest version
 
 1. Extract the entire `.zip` folder (keep `midnight_skewer.exe` and all `.dll` files together).
