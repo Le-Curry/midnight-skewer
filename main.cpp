@@ -1,5 +1,9 @@
 #include "raylib.h"
 
+#if defined(PLATFORM_WEB)
+#include <emscripten/emscripten.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -18,6 +22,11 @@ constexpr int MAX_TRAY_ITEMS = 6;
 constexpr int MAX_ORDER_ITEMS = 5;
 constexpr int MAX_STRIKES = 3;
 constexpr int ORDERS_PER_CHAOS_LEVEL = 5;
+
+constexpr float TWO_PI = 6.28318530718f;
+constexpr int AUDIO_SAMPLE_RATE = 44100;
+constexpr int AUDIO_BUFFER_SIZE = 4096;
+constexpr float BGM_DEFAULT_VOLUME = 0.35f;
 } // namespace Config
 
 namespace Palette {
@@ -104,6 +113,14 @@ struct ViewportTransform {
     float destH = static_cast<float>(Config::VIRTUAL_HEIGHT);
 };
 
+struct ChiptuneSynth {
+    float leadPhase = 0.0f;
+    float bassPhase = 0.0f;
+    float lfoPhase = 0.0f;
+    int stepIndex = 0;
+    int stepSample = 0;
+};
+
 struct GameData {
     GameState state = GameState::TITLE;
 
@@ -126,6 +143,22 @@ struct GameData {
     std::mt19937 rng{ std::random_device{}() };
 };
 
+struct AppContext {
+    GameData game;
+    RenderTexture2D canvas{};
+    AudioStream bgmStream{};
+    ChiptuneSynth synth;
+    bool bgmLoaded = false;
+    bool bgmStarted = false;
+    bool bgmMuted = false;
+#if !defined(PLATFORM_WEB)
+    bool isBorderless = false;
+#endif
+};
+
+static AppContext gApp;
+static short synthBuffer[Config::AUDIO_BUFFER_SIZE];
+
 static const std::array<IngredientDef, INGREDIENT_COUNT> INGREDIENTS = {{
     { IngredientId::SKEWER,   "SKEWER",   "SKW", false,  7, { 245, 148,  66, 255 }, KEY_ONE   },
     { IngredientId::NOODLES,  "NOODLES",  "NDL", false,  6, { 255, 212,  82, 255 }, KEY_TWO   },
@@ -138,9 +171,110 @@ static const std::array<IngredientDef, INGREDIENT_COUNT> INGREDIENTS = {{
 }};
 
 // -----------------------------------------------------------------------------
-// Window & Virtual Viewport Helpers
+// Procedural Night-Market Chiptune BGM (~110 BPM Pentatonic Loop)
 // -----------------------------------------------------------------------------
 
+static float ComputeStepEnvelope(int sampleIdx, int totalSamples, int attackSamples, int releaseSamples, float decayAmount) {
+    if (totalSamples <= 0) return 0.0f;
+    float env = 1.0f;
+    if (sampleIdx < attackSamples) {
+        env *= static_cast<float>(sampleIdx) / static_cast<float>(attackSamples);
+    }
+    int releaseStart = totalSamples - releaseSamples;
+    if (sampleIdx > releaseStart) {
+        float rem = static_cast<float>(totalSamples - sampleIdx) / static_cast<float>(releaseSamples);
+        env *= std::max(0.0f, rem);
+    }
+    float t = static_cast<float>(sampleIdx) / static_cast<float>(totalSamples);
+    env *= (1.0f - decayAmount * t);
+    return env;
+}
+
+static void FillBgmBuffer(short* buffer, int sampleCount) {
+    // 110 BPM eighth-note step (~0.2727s per step, 32 steps = 4 bars)
+    constexpr int STEPS_IN_LOOP = 32;
+    constexpr int SAMPLES_PER_STEP = (Config::AUDIO_SAMPLE_RATE * 60) / (110 * 2);
+
+    // D minor / F major pentatonic notes in Hz (0.0f = rest)
+    constexpr float D4 = 293.66f;
+    constexpr float F4 = 349.23f;
+    constexpr float G4 = 392.00f;
+    constexpr float A4 = 440.00f;
+    constexpr float C5 = 523.25f;
+    constexpr float D5 = 587.33f;
+    constexpr float F5 = 698.46f;
+
+    constexpr float D2 = 73.42f;
+    constexpr float F2 = 87.31f;
+    constexpr float G2 = 98.00f;
+    constexpr float A2 = 110.00f;
+    constexpr float C3 = 130.81f;
+
+    static constexpr std::array<float, STEPS_IN_LOOP> LEAD_NOTES = {
+        A4, C5, D5, A4,  F4, G4, A4, 0.0f,
+        G4, A4, C5, D5,  C5, A4, G4, 0.0f,
+        F4, A4, C5, F5,  D5, C5, A4, G4,
+        A4, G4, F4, D4,  F4, G4, A4, 0.0f
+    };
+
+    static constexpr std::array<float, STEPS_IN_LOOP> BASS_NOTES = {
+        D2, 0.0f, D2, A2,  D2, 0.0f, A2, 0.0f,
+        G2, 0.0f, G2, D2,  G2, 0.0f, D2, 0.0f,
+        F2, 0.0f, F2, C3,  F2, 0.0f, C3, 0.0f,
+        C3, 0.0f, C3, G2,  A2, 0.0f, A2, 0.0f
+    };
+
+    const float invSampleRate = 1.0f / static_cast<float>(Config::AUDIO_SAMPLE_RATE);
+
+    for (int i = 0; i < sampleCount; ++i) {
+        float leadFreq = LEAD_NOTES[gApp.synth.stepIndex];
+        float bassFreq = BASS_NOTES[gApp.synth.stepIndex];
+
+        float leadSample = 0.0f;
+        if (leadFreq > 0.0f) {
+            float lfo = std::sin(Config::TWO_PI * gApp.synth.lfoPhase) * 0.0035f;
+            gApp.synth.leadPhase += (leadFreq * (1.0f + lfo)) * invSampleRate;
+            if (gApp.synth.leadPhase >= 1.0f) gApp.synth.leadPhase -= 1.0f;
+
+            float tri = 1.0f - 4.0f * std::fabs(gApp.synth.leadPhase - 0.5f);
+            float pulse = (gApp.synth.leadPhase < 0.35f) ? 0.75f : -0.75f;
+            float env = ComputeStepEnvelope(gApp.synth.stepSample, SAMPLES_PER_STEP, 440, 660, 0.45f);
+            leadSample = (0.74f * tri + 0.26f * pulse) * env;
+        }
+
+        float bassSample = 0.0f;
+        if (bassFreq > 0.0f) {
+            gApp.synth.bassPhase += bassFreq * invSampleRate;
+            if (gApp.synth.bassPhase >= 1.0f) gApp.synth.bassPhase -= 1.0f;
+
+            float sineBass = std::sin(Config::TWO_PI * gApp.synth.bassPhase);
+            float triBass = 1.0f - 4.0f * std::fabs(gApp.synth.bassPhase - 0.5f);
+            float env = ComputeStepEnvelope(gApp.synth.stepSample, SAMPLES_PER_STEP, 520, 880, 0.35f);
+            bassSample = (0.68f * sineBass + 0.32f * triBass) * env;
+        }
+
+        gApp.synth.lfoPhase += 4.5f * invSampleRate;
+        if (gApp.synth.lfoPhase >= 1.0f) gApp.synth.lfoPhase -= 1.0f;
+
+        float mixed = leadSample * 0.30f + bassSample * 0.38f;
+        float pcm = mixed * 32767.0f;
+        if (pcm > 32767.0f) pcm = 32767.0f;
+        if (pcm < -32767.0f) pcm = -32767.0f;
+        buffer[i] = static_cast<short>(pcm);
+
+        gApp.synth.stepSample++;
+        if (gApp.synth.stepSample >= SAMPLES_PER_STEP) {
+            gApp.synth.stepSample = 0;
+            gApp.synth.stepIndex = (gApp.synth.stepIndex + 1) % STEPS_IN_LOOP;
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Window, Viewport, Audio & Input Helpers
+// -----------------------------------------------------------------------------
+
+#if !defined(PLATFORM_WEB)
 static void CenterWindowOnCurrentMonitor(int width, int height) {
     int monitor = GetCurrentMonitor();
     Vector2 monPos = GetMonitorPosition(monitor);
@@ -178,13 +312,20 @@ static void ApplyBorderlessFullscreen(bool enable, bool& isBorderless) {
     isBorderless = enable;
 #endif
 }
+#endif
 
 static ViewportTransform ComputeViewportTransform() {
-    int winW = std::max(1, GetScreenWidth());
-    int winH = std::max(1, GetScreenHeight());
+    int winW = GetScreenWidth();
+    int winH = GetScreenHeight();
+    if (winW <= 0) winW = 1;
+    if (winH <= 0) winH = 1;
+
     float scaleX = static_cast<float>(winW) / static_cast<float>(Config::VIRTUAL_WIDTH);
     float scaleY = static_cast<float>(winH) / static_cast<float>(Config::VIRTUAL_HEIGHT);
     float scale = std::min(scaleX, scaleY);
+    if (scale <= 0.0f) {
+        scale = 0.001f;
+    }
 
     ViewportTransform vt;
     vt.scale = scale;
@@ -196,11 +337,36 @@ static ViewportTransform ComputeViewportTransform() {
 }
 
 static Vector2 GetVirtualMousePosition(const ViewportTransform& vt) {
+    if (vt.scale <= 0.0f) {
+        return { -1.0f, -1.0f };
+    }
     Vector2 raw = GetMousePosition();
     return {
         (raw.x - vt.offsetX) / vt.scale,
         (raw.y - vt.offsetY) / vt.scale
     };
+}
+
+static bool IsButtonHovered(Vector2 mouse, Rectangle rec, bool enabled) {
+#if defined(PLATFORM_WEB)
+    (void)mouse;
+    (void)rec;
+    (void)enabled;
+    return false;
+#else
+    return enabled && CheckCollisionPointRec(mouse, rec);
+#endif
+}
+
+static bool IsButtonPressedDown(Vector2 mouse, Rectangle rec, bool enabled) {
+    return enabled && IsMouseButtonDown(MOUSE_BUTTON_LEFT) && CheckCollisionPointRec(mouse, rec);
+}
+
+static void ToggleBgmMute() {
+    gApp.bgmMuted = !gApp.bgmMuted;
+    if (gApp.bgmLoaded) {
+        SetAudioStreamVolume(gApp.bgmStream, gApp.bgmMuted ? 0.0f : Config::BGM_DEFAULT_VOLUME);
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -253,7 +419,7 @@ static void DrawTextWrapped(const char* text, int x, int y, int maxWidth, int fo
 
 static void DrawStar(Vector2 center, float outerRadius, float innerRadius, Color fillColor, Color outlineColor) {
     constexpr int POINTS = 5;
-    constexpr float PI_F = 3.14159265f;
+    constexpr float PI_F = Config::TWO_PI * 0.5f;
     Vector2 verts[POINTS * 2];
 
     for (int i = 0; i < POINTS * 2; ++i) {
@@ -647,7 +813,7 @@ static void UpdatePlaying(GameData& game, float dt) {
     if (game.chaosBannerTimer > 0.0f) game.chaosBannerTimer = std::max(0.0f, game.chaosBannerTimer - dt);
     if (game.toast.timer > 0.0f) game.toast.timer = std::max(0.0f, game.toast.timer - dt);
 
-    // Hotkeys 1-8 for ingredients
+    // Hotkeys 1-8 for ingredients (desktop keyboard convenience)
     for (int i = 0; i < INGREDIENT_COUNT; ++i) {
         if (IsKeyPressed(INGREDIENTS[i].hotkey)) {
             AddIngredientToTray(game, INGREDIENTS[i].id);
@@ -697,55 +863,101 @@ static void UpdatePlaying(GameData& game, float dt) {
 // Rendering (Virtual 1000x650 Canvas)
 // -----------------------------------------------------------------------------
 
+static void DrawBgmToggleButton(Vector2 mouse, bool clicked) {
+    Rectangle bgmBtn = { 824, 21, 148, 46 };
+    bool hovered = IsButtonHovered(mouse, bgmBtn, true);
+    bool pressedDown = IsButtonPressedDown(mouse, bgmBtn, true);
+
+    Rectangle drawBtn = bgmBtn;
+    if (pressedDown) drawBtn.y += 2.0f;
+
+    bool activeOn = !gApp.bgmMuted;
+    Color fill = pressedDown ? Palette::PANEL_HOVER :
+                 hovered ? Color{ 38, 44, 78, 255 } : Palette::PANEL_DARK;
+    Color border = activeOn ? Palette::ACCENT_CYAN : Palette::ACCENT_RED;
+
+    DrawRectangleRounded(drawBtn, 0.22f, 6, fill);
+    DrawRectangleLinesEx(drawBtn, (hovered || pressedDown) ? 2.5f : 2.0f, border);
+
+    // Small speaker primitive icon
+    float sx = drawBtn.x + 18.0f;
+    float sy = drawBtn.y + 23.0f;
+    Color iconCol = activeOn ? Palette::ACCENT_CYAN : Palette::TEXT_MUTED;
+    DrawRectangle(static_cast<int>(sx - 5), static_cast<int>(sy - 4), 5, 8, iconCol);
+    DrawTriangle({ sx, sy - 4 }, { sx, sy + 4 }, { sx + 6, sy + 8 }, iconCol);
+    DrawTriangle({ sx, sy - 4 }, { sx + 6, sy + 8 }, { sx + 6, sy - 8 }, iconCol);
+
+    if (activeOn) {
+        DrawLineEx({ sx + 9, sy - 4 }, { sx + 11, sy }, 1.8f, Palette::ACCENT_GREEN);
+        DrawLineEx({ sx + 11, sy }, { sx + 9, sy + 4 }, 1.8f, Palette::ACCENT_GREEN);
+    } else {
+        DrawLineEx({ sx + 9, sy - 5 }, { sx + 15, sy + 5 }, 2.0f, Palette::ACCENT_RED);
+        DrawLineEx({ sx + 15, sy - 5 }, { sx + 9, sy + 5 }, 2.0f, Palette::ACCENT_RED);
+    }
+
+    const char* label = activeOn ? "BGM ON" : "BGM OFF";
+    Color textCol = activeOn ? Palette::TEXT_PRIMARY : Palette::ACCENT_RED;
+    DrawText(label, static_cast<int>(drawBtn.x) + 42, static_cast<int>(drawBtn.y) + 10, 15, textCol);
+#if defined(PLATFORM_WEB)
+    DrawText("TAP AUDIO", static_cast<int>(drawBtn.x) + 42, static_cast<int>(drawBtn.y) + 28, 10, Palette::TEXT_MUTED);
+#else
+    DrawText("KEY [M]", static_cast<int>(drawBtn.x) + 42, static_cast<int>(drawBtn.y) + 28, 10, Palette::TEXT_MUTED);
+#endif
+
+    if (clicked && CheckCollisionPointRec(mouse, bgmBtn)) {
+        ToggleBgmMute();
+    }
+}
+
 static void DrawTopHud(const GameData& game) {
     Rectangle hudRec = { 16, 12, 968, 64 };
     DrawRectangleRounded(hudRec, 0.18f, 8, Palette::PANEL_SLATE);
     DrawRectangleLinesEx(hudRec, 2.0f, Palette::BORDER_AMBER);
 
     // Title & accent
-    DrawText("MIDNIGHT SKEWER", 34, 24, 24, Palette::BORDER_AMBER);
-    DrawText("NIGHT MARKET CHAOS", 35, 50, 11, Palette::ACCENT_CYAN);
+    DrawText("MIDNIGHT SKEWER", 30, 24, 21, Palette::BORDER_AMBER);
+    DrawText("NIGHT MARKET CHAOS", 31, 49, 11, Palette::ACCENT_CYAN);
 
     // Cash
-    DrawRectangleRounded({ 295, 22, 130, 44 }, 0.2f, 6, Palette::PANEL_DARK);
-    DrawText("CASH", 308, 27, 11, Palette::TEXT_MUTED);
+    DrawRectangleRounded({ 250, 22, 108, 44 }, 0.2f, 6, Palette::PANEL_DARK);
+    DrawText("CASH", 261, 27, 11, Palette::TEXT_MUTED);
     char cashBuf[32];
     std::snprintf(cashBuf, sizeof(cashBuf), "$%d", game.cash);
-    DrawText(cashBuf, 308, 41, 20, Palette::ACCENT_GREEN);
+    DrawText(cashBuf, 261, 41, 19, Palette::ACCENT_GREEN);
 
     // Orders Served
-    DrawRectangleRounded({ 437, 22, 120, 44 }, 0.2f, 6, Palette::PANEL_DARK);
-    DrawText("SERVED", 450, 27, 11, Palette::TEXT_MUTED);
+    DrawRectangleRounded({ 366, 22, 94, 44 }, 0.2f, 6, Palette::PANEL_DARK);
+    DrawText("SERVED", 377, 27, 11, Palette::TEXT_MUTED);
     char servedBuf[32];
     std::snprintf(servedBuf, sizeof(servedBuf), "%d", game.ordersServed);
-    DrawText(servedBuf, 450, 41, 20, Palette::TEXT_PRIMARY);
+    DrawText(servedBuf, 377, 41, 19, Palette::TEXT_PRIMARY);
 
     // Combo Multiplier
-    DrawRectangleRounded({ 569, 22, 120, 44 }, 0.2f, 6, Palette::PANEL_DARK);
-    DrawText("COMBO", 582, 27, 11, Palette::TEXT_MUTED);
+    DrawRectangleRounded({ 468, 22, 94, 44 }, 0.2f, 6, Palette::PANEL_DARK);
+    DrawText("COMBO", 479, 27, 11, Palette::TEXT_MUTED);
     char comboBuf[32];
     std::snprintf(comboBuf, sizeof(comboBuf), "x%d", std::max(1, game.combo));
     Color comboCol = (game.combo >= 3) ? Palette::ACCENT_GOLD :
                      (game.combo >= 2) ? Palette::ACCENT_CYAN : Palette::TEXT_MUTED;
     if (game.combo == 0) std::snprintf(comboBuf, sizeof(comboBuf), "x0");
-    DrawText(comboBuf, 582, 41, 20, comboCol);
+    DrawText(comboBuf, 479, 41, 19, comboCol);
 
     // Chaos Level
-    Rectangle chaosBox = { 701, 22, 126, 44 };
+    Rectangle chaosBox = { 570, 22, 104, 44 };
     DrawRectangleRounded(chaosBox, 0.2f, 6, Palette::PANEL_DARK);
     if (game.chaosBannerTimer > 0.0f) {
         DrawRectangleLinesEx(chaosBox, 2.0f, Palette::ACCENT_PURPLE);
     }
-    DrawText("CHAOS LV", 714, 27, 11, Palette::TEXT_MUTED);
+    DrawText("CHAOS LV", 581, 27, 11, Palette::TEXT_MUTED);
     char chaosBuf[32];
     std::snprintf(chaosBuf, sizeof(chaosBuf), "LV.%d", game.chaosLevel);
-    DrawText(chaosBuf, 714, 41, 20, Palette::ACCENT_PURPLE);
+    DrawText(chaosBuf, 581, 41, 19, Palette::ACCENT_PURPLE);
 
     // 3 Reputation Stars
-    DrawRectangleRounded({ 839, 22, 130, 44 }, 0.2f, 6, Palette::PANEL_DARK);
-    DrawText("REPUTATION", 854, 26, 10, Palette::TEXT_MUTED);
+    DrawRectangleRounded({ 682, 22, 130, 44 }, 0.2f, 6, Palette::PANEL_DARK);
+    DrawText("REPUTATION", 697, 26, 10, Palette::TEXT_MUTED);
     for (int s = 0; s < Config::MAX_STRIKES; ++s) {
-        Vector2 starCenter = { 862.0f + s * 39.0f, 51.0f };
+        Vector2 starCenter = { 705.0f + s * 39.0f, 51.0f };
         bool lit = (s < game.starsRemaining);
         Color fill = lit ? Palette::ACCENT_GOLD : Color{ 44, 48, 78, 255 };
         Color outline = lit ? Palette::BORDER_AMBER : Palette::BORDER_DIM;
@@ -758,6 +970,7 @@ static void DrawCustomerCards(GameData& game, Vector2 mouse, bool clicked) {
     constexpr float cardW = 312.0f;
     constexpr float cardH = 278.0f;
     constexpr float gap = 16.0f;
+    bool activePlay = (game.state == GameState::PLAYING);
 
     for (int i = 0; i < Config::MAX_SLOTS; ++i) {
         float cardX = 16.0f + i * (cardW + gap);
@@ -847,29 +1060,36 @@ static void DrawCustomerCards(GameData& game, Vector2 mouse, bool clicked) {
             }
         }
 
-        // SERVE button
-        Rectangle serveBtn = { animRec.x + 12, animRec.y + 228, 288, 38 };
-        bool hovered = (game.state == GameState::PLAYING) && CheckCollisionPointRec(mouse, serveBtn);
+        // SERVE button (kept spaced above the Tray / TRASH bar)
+        Rectangle serveBtn = { animRec.x + 12, animRec.y + 226, 288, 40 };
+        bool hovered = IsButtonHovered(mouse, serveBtn, activePlay);
+        bool pressedDown = IsButtonPressedDown(mouse, serveBtn, activePlay);
+        Rectangle drawBtn = serveBtn;
+        if (pressedDown) drawBtn.y += 2.0f;
 
         Color btnFill = match.exactMatch
-                            ? (hovered ? Color{ 72, 240, 150, 255 } : Palette::ACCENT_GREEN)
-                            : (hovered ? Palette::PANEL_HOVER : Palette::PANEL_DARK);
-        Color btnBorder = match.exactMatch ? Palette::ACCENT_GREEN : Palette::BORDER_DIM;
-        Color btnTextCol = match.exactMatch ? Palette::TEXT_DARK : Palette::TEXT_MUTED;
+                            ? ((hovered || pressedDown) ? Color{ 72, 240, 150, 255 } : Palette::ACCENT_GREEN)
+                            : ((hovered || pressedDown) ? Palette::PANEL_HOVER : Palette::PANEL_DARK);
+        Color btnBorder = match.exactMatch ? Palette::ACCENT_GREEN :
+                          (pressedDown ? Palette::ACCENT_CYAN : Palette::BORDER_DIM);
+        Color btnTextCol = match.exactMatch ? Palette::TEXT_DARK :
+                           (pressedDown ? Palette::TEXT_PRIMARY : Palette::TEXT_MUTED);
         const char* btnLabel = match.exactMatch ? "SERVE ORDER!" : "SERVE";
 
-        DrawRectangleRounded(serveBtn, 0.2f, 6, btnFill);
-        DrawRectangleLinesEx(serveBtn, 2.0f, btnBorder);
-        DrawTextCentered(btnLabel, cx + 156, cy + 239, 17, btnTextCol);
+        DrawRectangleRounded(drawBtn, 0.2f, 6, btnFill);
+        DrawRectangleLinesEx(drawBtn, 2.0f, btnBorder);
+        DrawTextCentered(btnLabel, cx + 156, static_cast<int>(drawBtn.y) + 12, 17, btnTextCol);
 
-        if (clicked && hovered && game.state == GameState::PLAYING) {
+        if (clicked && activePlay && CheckCollisionPointRec(mouse, serveBtn)) {
             ServeCustomer(game, i);
         }
     }
 }
 
 static void DrawTrayCounter(GameData& game, Vector2 mouse, bool clicked) {
-    Rectangle trayBar = { 16, 378, 968, 64 };
+    bool activePlay = (game.state == GameState::PLAYING);
+
+    Rectangle trayBar = { 16, 378, 968, 66 };
     DrawRectangleRounded(trayBar, 0.14f, 8, Palette::PANEL_SLATE);
     Color barBorder = (game.trayWarnTimer > 0.0f) ? Palette::ACCENT_RED : Palette::BORDER_AMBER;
     DrawRectangleLinesEx(trayBar, 2.0f, barBorder);
@@ -877,28 +1097,32 @@ static void DrawTrayCounter(GameData& game, Vector2 mouse, bool clicked) {
     char labelBuf[32];
     std::snprintf(labelBuf, sizeof(labelBuf), "TRAY (%d/%d):",
                   static_cast<int>(game.tray.size()), Config::MAX_TRAY_ITEMS);
-    DrawText(labelBuf, 30, 401, 16, Palette::BORDER_AMBER);
+    DrawText(labelBuf, 28, 403, 16, Palette::BORDER_AMBER);
 
-    // Draw up to 6 picked item pills
-    constexpr float pillStartX = 148.0f;
-    constexpr float pillW = 110.0f;
-    constexpr float pillH = 42.0f;
+    // Draw up to 6 picked item pills with clear spacing before the TRASH button
+    constexpr float pillStartX = 144.0f;
+    constexpr float pillW = 104.0f;
+    constexpr float pillH = 44.0f;
     constexpr float pillGap = 8.0f;
 
     for (int i = 0; i < Config::MAX_TRAY_ITEMS; ++i) {
         Rectangle pillRec = { pillStartX + i * (pillW + pillGap), 389.0f, pillW, pillH };
         if (i < static_cast<int>(game.tray.size())) {
             const IngredientDef& def = INGREDIENTS[static_cast<int>(game.tray[i])];
-            bool pillHover = (game.state == GameState::PLAYING) && CheckCollisionPointRec(mouse, pillRec);
-            Color bg = pillHover ? Color{ 55, 62, 108, 255 } : Palette::PANEL_DARK;
+            bool pillHover = IsButtonHovered(mouse, pillRec, activePlay);
+            bool pillDown = IsButtonPressedDown(mouse, pillRec, activePlay);
+            Rectangle drawPill = pillRec;
+            if (pillDown) drawPill.y += 1.5f;
 
-            DrawRectangleRounded(pillRec, 0.3f, 6, bg);
-            DrawRectangleLinesEx(pillRec, 2.0f, def.color);
-            DrawIngredientIcon(def.id, { pillRec.x + 18, pillRec.y + 21 }, 0.75f, def.color);
-            DrawText(def.shortCode, static_cast<int>(pillRec.x) + 36, static_cast<int>(pillRec.y) + 14,
+            Color bg = (pillHover || pillDown) ? Color{ 55, 62, 108, 255 } : Palette::PANEL_DARK;
+
+            DrawRectangleRounded(drawPill, 0.3f, 6, bg);
+            DrawRectangleLinesEx(drawPill, 2.0f, def.color);
+            DrawIngredientIcon(def.id, { drawPill.x + 18, drawPill.y + 22 }, 0.75f, def.color);
+            DrawText(def.shortCode, static_cast<int>(drawPill.x) + 36, static_cast<int>(drawPill.y) + 15,
                      14, Palette::TEXT_PRIMARY);
 
-            if (clicked && pillHover && game.state == GameState::PLAYING) {
+            if (clicked && activePlay && CheckCollisionPointRec(mouse, pillRec)) {
                 game.tray.erase(game.tray.begin() + i);
             }
         } else {
@@ -907,16 +1131,25 @@ static void DrawTrayCounter(GameData& game, Vector2 mouse, bool clicked) {
         }
     }
 
-    // TRASH button
-    Rectangle trashBtn = { 856, 389, 114, 42 };
-    bool trashHover = (game.state == GameState::PLAYING) && CheckCollisionPointRec(mouse, trashBtn);
-    Color trashBg = trashHover ? Color{ 160, 42, 62, 255 } : Color{ 98, 30, 48, 255 };
-    DrawRectangleRounded(trashBtn, 0.22f, 6, trashBg);
-    DrawRectangleLinesEx(trashBtn, 2.0f, Palette::ACCENT_RED);
-    DrawTextCentered("TRASH", 913, 396, 15, Palette::TEXT_PRIMARY);
-    DrawTextCentered("[BKSP]", 913, 414, 10, Palette::TEXT_MUTED);
+    // Thumb-friendly TRASH button spaced cleanly away from SERVE and tray pills
+    Rectangle trashBtn = { 840, 386, 132, 50 };
+    bool trashHover = IsButtonHovered(mouse, trashBtn, activePlay);
+    bool trashDown = IsButtonPressedDown(mouse, trashBtn, activePlay);
+    Rectangle drawTrash = trashBtn;
+    if (trashDown) drawTrash.y += 2.0f;
 
-    if (clicked && trashHover && game.state == GameState::PLAYING) {
+    Color trashBg = trashDown ? Color{ 195, 50, 74, 255 } :
+                    trashHover ? Color{ 160, 42, 62, 255 } : Color{ 98, 30, 48, 255 };
+    DrawRectangleRounded(drawTrash, 0.22f, 6, trashBg);
+    DrawRectangleLinesEx(drawTrash, 2.0f, Palette::ACCENT_RED);
+    DrawTextCentered("TRASH", 906, static_cast<int>(drawTrash.y) + 10, 16, Palette::TEXT_PRIMARY);
+#if defined(PLATFORM_WEB)
+    DrawTextCentered("CLEAR TRAY", 906, static_cast<int>(drawTrash.y) + 30, 10, Palette::TEXT_MUTED);
+#else
+    DrawTextCentered("[BACKSPACE]", 906, static_cast<int>(drawTrash.y) + 30, 10, Palette::TEXT_MUTED);
+#endif
+
+    if (clicked && activePlay && CheckCollisionPointRec(mouse, trashBtn)) {
         if (!game.tray.empty()) {
             game.tray.clear();
             ShowToast(game, "TRAY CLEARED", Palette::TEXT_MUTED, 1.2f);
@@ -926,11 +1159,12 @@ static void DrawTrayCounter(GameData& game, Vector2 mouse, bool clicked) {
 
 static void DrawIngredientGrid(GameData& game, Vector2 mouse, bool clicked) {
     constexpr float startX = 16.0f;
-    constexpr float startY = 454.0f;
+    constexpr float startY = 456.0f;
     constexpr float btnW = 233.0f;
-    constexpr float btnH = 71.0f;
+    constexpr float btnH = 70.0f;
     constexpr float gapX = 12.0f;
     constexpr float gapY = 10.0f;
+    bool activePlay = (game.state == GameState::PLAYING);
 
     for (int i = 0; i < INGREDIENT_COUNT; ++i) {
         int row = i / 4;
@@ -940,11 +1174,13 @@ static void DrawIngredientGrid(GameData& game, Vector2 mouse, bool clicked) {
 
         const IngredientDef& def = INGREDIENTS[i];
         Rectangle btnRec = { bx, by, btnW, btnH };
-        bool hovered = (game.state == GameState::PLAYING) && CheckCollisionPointRec(mouse, btnRec);
-        bool flashed = game.buttonFlash[i] > 0.0f;
+        bool hovered = IsButtonHovered(mouse, btnRec, activePlay);
+        bool pressedDown = IsButtonPressedDown(mouse, btnRec, activePlay);
+        bool flashed = (game.buttonFlash[i] > 0.0f) || pressedDown;
 
+        Rectangle drawRec = btnRec;
         if (flashed) {
-            btnRec.y += 2.0f;
+            drawRec.y += 2.0f;
         }
 
         Color fill = flashed ? Palette::PANEL_HOVER :
@@ -952,24 +1188,24 @@ static void DrawIngredientGrid(GameData& game, Vector2 mouse, bool clicked) {
         Color border = (flashed || hovered) ? def.color :
                        (def.isChaos ? Color{ 130, 78, 195, 255 } : Palette::BORDER_DIM);
 
-        DrawRectangleRounded(btnRec, 0.16f, 6, fill);
-        DrawRectangleLinesEx(btnRec, (flashed || hovered) ? 2.5f : 2.0f, border);
+        DrawRectangleRounded(drawRec, 0.16f, 6, fill);
+        DrawRectangleLinesEx(drawRec, (flashed || hovered) ? 2.5f : 2.0f, border);
 
         // Left colored accent bar
-        DrawRectangleRounded({ btnRec.x + 6, btnRec.y + 8, 6, btnH - 16 }, 0.5f, 4, def.color);
+        DrawRectangleRounded({ drawRec.x + 6, drawRec.y + 8, 6, btnH - 16 }, 0.5f, 4, def.color);
 
         // Icon
-        DrawIngredientIcon(def.id, { btnRec.x + 38, btnRec.y + 36 }, 1.15f, def.color);
+        DrawIngredientIcon(def.id, { drawRec.x + 38, drawRec.y + 35 }, 1.15f, def.color);
 
         // Name and Category
-        DrawText(def.name, static_cast<int>(btnRec.x) + 64, static_cast<int>(btnRec.y) + 16,
+        DrawText(def.name, static_cast<int>(drawRec.x) + 64, static_cast<int>(drawRec.y) + 15,
                  19, Palette::TEXT_PRIMARY);
         DrawText(def.isChaos ? "CHAOS ITEM" : "CLASSIC",
-                 static_cast<int>(btnRec.x) + 64, static_cast<int>(btnRec.y) + 42,
+                 static_cast<int>(drawRec.x) + 64, static_cast<int>(drawRec.y) + 41,
                  11, def.isChaos ? Palette::ACCENT_PURPLE : Palette::TEXT_MUTED);
 
         // Hotkey badge [1]..[8]
-        Rectangle keyBadge = { btnRec.x + btnW - 36, btnRec.y + 10, 26, 22 };
+        Rectangle keyBadge = { drawRec.x + btnW - 36, drawRec.y + 10, 26, 22 };
         DrawRectangleRounded(keyBadge, 0.25f, 4, Palette::PANEL_DARK);
         DrawRectangleLinesEx(keyBadge, 1.0f, def.color);
         char keyBuf[4];
@@ -977,7 +1213,7 @@ static void DrawIngredientGrid(GameData& game, Vector2 mouse, bool clicked) {
         DrawTextCentered(keyBuf, static_cast<int>(keyBadge.x + 13), static_cast<int>(keyBadge.y + 5),
                          13, def.color);
 
-        if (clicked && hovered && game.state == GameState::PLAYING) {
+        if (clicked && activePlay && CheckCollisionPointRec(mouse, btnRec)) {
             AddIngredientToTray(game, def.id);
         }
     }
@@ -987,8 +1223,13 @@ static void DrawFooter(const GameData& game) {
     DrawRectangle(0, 616, Config::VIRTUAL_WIDTH, 34, Palette::PANEL_DARK);
     DrawLine(0, 616, Config::VIRTUAL_WIDTH, 616, Palette::BORDER_DIM);
 
-    DrawText("[1-8] Pick   |   [Bksp] Trash   |   [F11 / Alt+Enter] Screen   |   [Esc] Exit",
+#if defined(PLATFORM_WEB)
+    DrawText("Tap Ingredients to Build  |  Tap SERVE to Deliver  |  Tap TRASH to Clear",
              18, 625, 14, Palette::TEXT_MUTED);
+#else
+    DrawText("[1-8] Pick  |  [Bksp] Trash  |  [M] Mute  |  [F11/Alt+Enter] Screen  |  [Esc] Exit",
+             18, 625, 14, Palette::TEXT_MUTED);
+#endif
 
     if (game.toast.timer > 0.0f) {
         int textW = MeasureText(game.toast.text.c_str(), 15);
@@ -1002,35 +1243,49 @@ static void DrawFooter(const GameData& game) {
 static void DrawTitleOverlay(GameData& game, Vector2 mouse, bool clicked) {
     DrawRectangle(0, 0, Config::VIRTUAL_WIDTH, Config::VIRTUAL_HEIGHT, { 10, 11, 24, 210 });
 
-    Rectangle modal = { 210, 115, 580, 420 };
+    Rectangle modal = { 210, 110, 580, 430 };
     DrawRectangleRounded(modal, 0.08f, 10, Palette::PANEL_SLATE);
     DrawRectangleLinesEx(modal, 3.0f, Palette::BORDER_AMBER);
 
-    DrawTextCentered("MIDNIGHT SKEWER", 500, 155, 44, Palette::BORDER_AMBER);
-    DrawTextCentered("A chaotic night-market stall survival sim", 500, 210, 18, Palette::ACCENT_CYAN);
+    DrawTextCentered("MIDNIGHT SKEWER", 500, 148, 44, Palette::BORDER_AMBER);
+    DrawTextCentered("A chaotic night-market stall survival sim", 500, 203, 18, Palette::ACCENT_CYAN);
 
     // Mini instructions card
-    Rectangle infoBox = { 255, 255, 490, 165 };
+    Rectangle infoBox = { 255, 245, 490, 170 };
     DrawRectangleRounded(infoBox, 0.08f, 8, Palette::PANEL_DARK);
     DrawRectangleLinesEx(infoBox, 1.5f, Palette::BORDER_DIM);
 
-    DrawText("HOW TO SURVIVE THE NIGHT SHIFT:", 280, 272, 15, Palette::ACCENT_GOLD);
-    DrawText("- Press [1-8] or click buttons to build orders on your Tray.", 280, 300, 14, Palette::TEXT_PRIMARY);
-    DrawText("- Match all items [OK] (order does not matter), then click SERVE.", 280, 324, 14, Palette::TEXT_PRIMARY);
-    DrawText("- Every 5 orders raises CHAOS LEVEL: faster timers & wilder food!", 280, 348, 14, Palette::ACCENT_PURPLE);
-    DrawText("- 3 mistakes or walk-outs (0 Stars) closes your stall.", 280, 372, 14, Palette::ACCENT_RED);
+    DrawText("HOW TO SURVIVE THE NIGHT SHIFT:", 280, 263, 15, Palette::ACCENT_GOLD);
+    DrawText("- Tap ingredients (or press 1-8) to load your Tray.", 280, 291, 14, Palette::TEXT_PRIMARY);
+    DrawText("- Match all items [OK] (any order), then tap SERVE.", 280, 316, 14, Palette::TEXT_PRIMARY);
+    DrawText("- Every 5 orders raises CHAOS LEVEL: faster & wilder!", 280, 341, 14, Palette::ACCENT_PURPLE);
+    DrawText("- 3 mistakes or walk-outs (0 Stars) closes your stall.", 280, 366, 14, Palette::ACCENT_RED);
 
-    // OPEN STALL button
-    Rectangle openBtn = { 360, 446, 280, 56 };
-    bool hovered = CheckCollisionPointRec(mouse, openBtn);
-    Color btnCol = hovered ? Color{ 70, 238, 152, 255 } : Palette::ACCENT_GREEN;
-    DrawRectangleRounded(openBtn, 0.2f, 8, btnCol);
-    DrawRectangleLinesEx(openBtn, 2.5f, Palette::TEXT_PRIMARY);
-    DrawTextCentered("OPEN STALL", 500, 463, 24, Palette::TEXT_DARK);
-    DrawTextCentered("Press ENTER or SPACE", 500, 509, 12, Palette::TEXT_MUTED);
+    // OPEN STALL button (large tap target)
+    Rectangle openBtn = { 350, 438, 300, 62 };
+    bool hovered = IsButtonHovered(mouse, openBtn, true);
+    bool pressedDown = IsButtonPressedDown(mouse, openBtn, true);
+    Rectangle drawBtn = openBtn;
+    if (pressedDown) drawBtn.y += 2.0f;
 
+    Color btnCol = (hovered || pressedDown) ? Color{ 70, 238, 152, 255 } : Palette::ACCENT_GREEN;
+    DrawRectangleRounded(drawBtn, 0.2f, 8, btnCol);
+    DrawRectangleLinesEx(drawBtn, 2.5f, Palette::TEXT_PRIMARY);
+    DrawTextCentered("OPEN STALL", 500, static_cast<int>(drawBtn.y) + 18, 25, Palette::TEXT_DARK);
+#if defined(PLATFORM_WEB)
+    DrawTextCentered("Tap OPEN STALL to begin", 500, 512, 12, Palette::TEXT_MUTED);
+#else
+    DrawTextCentered("Tap button or press ENTER / SPACE", 500, 512, 12, Palette::TEXT_MUTED);
+#endif
+
+    bool startTapped = clicked && CheckCollisionPointRec(mouse, openBtn);
+#if !defined(PLATFORM_WEB)
     bool altHeld = IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_RIGHT_ALT);
-    if ((clicked && hovered) || (!altHeld && IsKeyPressed(KEY_ENTER)) || IsKeyPressed(KEY_SPACE)) {
+    bool startKey = (!altHeld && IsKeyPressed(KEY_ENTER)) || IsKeyPressed(KEY_SPACE);
+#else
+    bool startKey = false;
+#endif
+    if (startTapped || startKey) {
         ResetGame(game, GameState::PLAYING);
     }
 }
@@ -1038,15 +1293,15 @@ static void DrawTitleOverlay(GameData& game, Vector2 mouse, bool clicked) {
 static void DrawGameOverOverlay(GameData& game, Vector2 mouse, bool clicked) {
     DrawRectangle(0, 0, Config::VIRTUAL_WIDTH, Config::VIRTUAL_HEIGHT, { 12, 8, 22, 215 });
 
-    Rectangle modal = { 240, 110, 520, 430 };
+    Rectangle modal = { 240, 105, 520, 440 };
     DrawRectangleRounded(modal, 0.08f, 10, Palette::PANEL_SLATE);
     DrawRectangleLinesEx(modal, 3.0f, Palette::ACCENT_RED);
 
-    DrawTextCentered("STALL CLOSED!", 500, 142, 40, Palette::ACCENT_RED);
-    DrawTextCentered("You lost all 3 Reputation Stars.", 500, 192, 17, Palette::TEXT_MUTED);
+    DrawTextCentered("STALL CLOSED!", 500, 136, 40, Palette::ACCENT_RED);
+    DrawTextCentered("You lost all 3 Reputation Stars.", 500, 186, 17, Palette::TEXT_MUTED);
 
     // Stats panel
-    Rectangle statsBox = { 285, 232, 430, 190 };
+    Rectangle statsBox = { 285, 226, 430, 190 };
     DrawRectangleRounded(statsBox, 0.08f, 8, Palette::PANEL_DARK);
     DrawRectangleLinesEx(statsBox, 1.5f, Palette::BORDER_DIM);
 
@@ -1058,29 +1313,130 @@ static void DrawGameOverOverlay(GameData& game, Vector2 mouse, bool clicked) {
 
     char buf[32];
     std::snprintf(buf, sizeof(buf), "$%d", game.cash);
-    drawStatRow("Total Cash Earned", buf, 255, Palette::ACCENT_GREEN);
+    drawStatRow("Total Cash Earned", buf, 249, Palette::ACCENT_GREEN);
 
     std::snprintf(buf, sizeof(buf), "%d", game.ordersServed);
-    drawStatRow("Orders Served", buf, 297, Palette::TEXT_PRIMARY);
+    drawStatRow("Orders Served", buf, 291, Palette::TEXT_PRIMARY);
 
     std::snprintf(buf, sizeof(buf), "x%d", game.bestCombo);
-    drawStatRow("Best Combo", buf, 339, Palette::ACCENT_GOLD);
+    drawStatRow("Best Combo", buf, 333, Palette::ACCENT_GOLD);
 
     std::snprintf(buf, sizeof(buf), "LV.%d", game.chaosLevel);
-    drawStatRow("Chaos Level Reached", buf, 381, Palette::ACCENT_PURPLE);
+    drawStatRow("Chaos Level Reached", buf, 375, Palette::ACCENT_PURPLE);
 
-    // REOPEN STALL button
-    Rectangle retryBtn = { 355, 444, 290, 56 };
-    bool hovered = CheckCollisionPointRec(mouse, retryBtn);
-    Color btnCol = hovered ? Color{ 255, 188, 66, 255 } : Palette::BORDER_AMBER;
-    DrawRectangleRounded(retryBtn, 0.2f, 8, btnCol);
-    DrawRectangleLinesEx(retryBtn, 2.5f, Palette::TEXT_PRIMARY);
-    DrawTextCentered("REOPEN STALL", 500, 461, 23, Palette::TEXT_DARK);
-    DrawTextCentered("Press [R] to Restart", 500, 509, 12, Palette::TEXT_MUTED);
+    // REOPEN STALL button (large tap target)
+    Rectangle retryBtn = { 345, 438, 310, 62 };
+    bool hovered = IsButtonHovered(mouse, retryBtn, true);
+    bool pressedDown = IsButtonPressedDown(mouse, retryBtn, true);
+    Rectangle drawBtn = retryBtn;
+    if (pressedDown) drawBtn.y += 2.0f;
 
-    if ((clicked && hovered) || IsKeyPressed(KEY_R)) {
+    Color btnCol = (hovered || pressedDown) ? Color{ 255, 188, 66, 255 } : Palette::BORDER_AMBER;
+    DrawRectangleRounded(drawBtn, 0.2f, 8, btnCol);
+    DrawRectangleLinesEx(drawBtn, 2.5f, Palette::TEXT_PRIMARY);
+    DrawTextCentered("REOPEN STALL", 500, static_cast<int>(drawBtn.y) + 18, 24, Palette::TEXT_DARK);
+#if defined(PLATFORM_WEB)
+    DrawTextCentered("Tap REOPEN STALL to play again", 500, 512, 12, Palette::TEXT_MUTED);
+#else
+    DrawTextCentered("Tap button or press [R] to Restart", 500, 512, 12, Palette::TEXT_MUTED);
+#endif
+
+    bool retryTapped = clicked && CheckCollisionPointRec(mouse, retryBtn);
+#if !defined(PLATFORM_WEB)
+    bool retryKey = IsKeyPressed(KEY_R);
+#else
+    bool retryKey = false;
+#endif
+    if (retryTapped || retryKey) {
         ResetGame(game, GameState::PLAYING);
     }
+}
+
+// -----------------------------------------------------------------------------
+// Frame Update & Draw
+// -----------------------------------------------------------------------------
+
+static void UpdateDrawFrame(void) {
+    float dt = std::min(GetFrameTime(), 0.1f);
+
+#if !defined(PLATFORM_WEB)
+    bool altHeld = IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_RIGHT_ALT);
+    if (IsKeyPressed(KEY_F11) || (altHeld && IsKeyPressed(KEY_ENTER))) {
+        ApplyBorderlessFullscreen(!gApp.isBorderless, gApp.isBorderless);
+    }
+    if (IsKeyPressed(KEY_M)) {
+        ToggleBgmMute();
+    }
+#endif
+
+    ViewportTransform vt = ComputeViewportTransform();
+    Vector2 virtualMouse = GetVirtualMousePosition(vt);
+    bool clicked = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+
+#if defined(PLATFORM_WEB)
+    // Start procedural AudioStream on first user gesture for mobile browser & TWA autoplay compliance
+    if (gApp.bgmLoaded && !gApp.bgmStarted && clicked) {
+        PlayAudioStream(gApp.bgmStream);
+        SetAudioStreamVolume(gApp.bgmStream, gApp.bgmMuted ? 0.0f : Config::BGM_DEFAULT_VOLUME);
+        gApp.bgmStarted = true;
+    }
+#endif
+
+    // Refill procedural BGM AudioStream whenever processed
+    if (gApp.bgmLoaded && gApp.bgmStarted) {
+        while (IsAudioStreamProcessed(gApp.bgmStream)) {
+            FillBgmBuffer(synthBuffer, Config::AUDIO_BUFFER_SIZE);
+            UpdateAudioStream(gApp.bgmStream, synthBuffer, Config::AUDIO_BUFFER_SIZE);
+        }
+    }
+
+    if (gApp.game.state == GameState::PLAYING) {
+        UpdatePlaying(gApp.game, dt);
+    }
+
+    // 1. Render entire game to the virtual 1000x650 canvas
+    BeginTextureMode(gApp.canvas);
+    DrawNightMarketBackground();
+
+    DrawTopHud(gApp.game);
+    DrawCustomerCards(gApp.game, virtualMouse, clicked);
+    DrawTrayCounter(gApp.game, virtualMouse, clicked);
+    DrawIngredientGrid(gApp.game, virtualMouse, clicked);
+    DrawFooter(gApp.game);
+
+    if (gApp.game.redFlashTimer > 0.0f) {
+        unsigned char alpha = static_cast<unsigned char>(130.0f * (gApp.game.redFlashTimer / 0.38f));
+        DrawRectangle(0, 0, Config::VIRTUAL_WIDTH, Config::VIRTUAL_HEIGHT, { 255, 40, 60, alpha });
+    }
+
+    if (gApp.game.state == GameState::TITLE) {
+        DrawTitleOverlay(gApp.game, virtualMouse, clicked);
+    } else if (gApp.game.state == GameState::GAME_OVER) {
+        DrawGameOverOverlay(gApp.game, virtualMouse, clicked);
+    }
+
+    // Always draw BGM toggle in top-right corner so it stays accessible on every screen
+    DrawBgmToggleButton(virtualMouse, clicked);
+    EndTextureMode();
+
+    // 2. Present virtual canvas centered and scaled proportionally with dark indigo margins
+    BeginDrawing();
+    ClearBackground(Palette::BG_INDIGO);
+
+    Rectangle srcRec = {
+        0.0f,
+        0.0f,
+        static_cast<float>(gApp.canvas.texture.width),
+        -static_cast<float>(gApp.canvas.texture.height)
+    };
+    Rectangle dstRec = {
+        vt.offsetX,
+        vt.offsetY,
+        vt.destW,
+        vt.destH
+    };
+    DrawTexturePro(gApp.canvas.texture, srcRec, dstRec, { 0.0f, 0.0f }, 0.0f, WHITE);
+    EndDrawing();
 }
 
 // -----------------------------------------------------------------------------
@@ -1090,79 +1446,45 @@ static void DrawGameOverOverlay(GameData& game, Vector2 mouse, bool clicked) {
 int main() {
     SetConfigFlags(FLAG_WINDOW_RESIZABLE);
     InitWindow(Config::VIRTUAL_WIDTH, Config::VIRTUAL_HEIGHT, "Midnight Skewer");
-    CenterWindowOnCurrentMonitor(Config::VIRTUAL_WIDTH, Config::VIRTUAL_HEIGHT);
-    SetTargetFPS(Config::TARGET_FPS);
+    InitAudioDevice();
 
-    // Launch directly into borderless fullscreen at the monitor's native resolution
-    bool isBorderless = false;
-    ApplyBorderlessFullscreen(true, isBorderless);
-
-    RenderTexture2D canvas = LoadRenderTexture(Config::VIRTUAL_WIDTH, Config::VIRTUAL_HEIGHT);
-    SetTextureFilter(canvas.texture, TEXTURE_FILTER_BILINEAR);
-
-    GameData game;
-    ResetGame(game, GameState::TITLE);
-
-    while (!WindowShouldClose()) {
-        float dt = GetFrameTime();
-
-        // Toggle between borderless fullscreen and centered 1000x650 window
-        bool altHeld = IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_RIGHT_ALT);
-        if (IsKeyPressed(KEY_F11) || (altHeld && IsKeyPressed(KEY_ENTER))) {
-            ApplyBorderlessFullscreen(!isBorderless, isBorderless);
-        }
-
-        ViewportTransform vt = ComputeViewportTransform();
-        Vector2 virtualMouse = GetVirtualMousePosition(vt);
-        bool clicked = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
-
-        if (game.state == GameState::PLAYING) {
-            UpdatePlaying(game, dt);
-        }
-
-        // 1. Render entire game to the virtual 1000x650 canvas
-        BeginTextureMode(canvas);
-        DrawNightMarketBackground();
-
-        DrawTopHud(game);
-        DrawCustomerCards(game, virtualMouse, clicked);
-        DrawTrayCounter(game, virtualMouse, clicked);
-        DrawIngredientGrid(game, virtualMouse, clicked);
-        DrawFooter(game);
-
-        if (game.redFlashTimer > 0.0f) {
-            unsigned char alpha = static_cast<unsigned char>(130.0f * (game.redFlashTimer / 0.38f));
-            DrawRectangle(0, 0, Config::VIRTUAL_WIDTH, Config::VIRTUAL_HEIGHT, { 255, 40, 60, alpha });
-        }
-
-        if (game.state == GameState::TITLE) {
-            DrawTitleOverlay(game, virtualMouse, clicked);
-        } else if (game.state == GameState::GAME_OVER) {
-            DrawGameOverOverlay(game, virtualMouse, clicked);
-        }
-        EndTextureMode();
-
-        // 2. Present virtual canvas centered and scaled proportionally with dark indigo margins
-        BeginDrawing();
-        ClearBackground(Palette::BG_INDIGO);
-
-        Rectangle srcRec = {
-            0.0f,
-            0.0f,
-            static_cast<float>(canvas.texture.width),
-            -static_cast<float>(canvas.texture.height)
-        };
-        Rectangle dstRec = {
-            vt.offsetX,
-            vt.offsetY,
-            vt.destW,
-            vt.destH
-        };
-        DrawTexturePro(canvas.texture, srcRec, dstRec, { 0.0f, 0.0f }, 0.0f, WHITE);
-        EndDrawing();
+    SetAudioStreamBufferSizeDefault(Config::AUDIO_BUFFER_SIZE);
+    gApp.bgmStream = LoadAudioStream(Config::AUDIO_SAMPLE_RATE, 16, 1);
+    gApp.bgmLoaded = (gApp.bgmStream.buffer != nullptr);
+    if (gApp.bgmLoaded) {
+        SetAudioStreamVolume(gApp.bgmStream, Config::BGM_DEFAULT_VOLUME);
     }
 
-    UnloadRenderTexture(canvas);
+#if defined(PLATFORM_WEB)
+    SetExitKey(KEY_NULL);
+#else
+    CenterWindowOnCurrentMonitor(Config::VIRTUAL_WIDTH, Config::VIRTUAL_HEIGHT);
+    SetTargetFPS(Config::TARGET_FPS);
+    ApplyBorderlessFullscreen(true, gApp.isBorderless);
+    if (gApp.bgmLoaded) {
+        PlayAudioStream(gApp.bgmStream);
+        gApp.bgmStarted = true;
+    }
+#endif
+
+    gApp.canvas = LoadRenderTexture(Config::VIRTUAL_WIDTH, Config::VIRTUAL_HEIGHT);
+    SetTextureFilter(gApp.canvas.texture, TEXTURE_FILTER_BILINEAR);
+
+    ResetGame(gApp.game, GameState::TITLE);
+
+#if defined(PLATFORM_WEB)
+    emscripten_set_main_loop(UpdateDrawFrame, 0, 1);
+#else
+    while (!WindowShouldClose()) {
+        UpdateDrawFrame();
+    }
+    if (gApp.bgmLoaded) {
+        UnloadAudioStream(gApp.bgmStream);
+    }
+    UnloadRenderTexture(gApp.canvas);
+    CloseAudioDevice();
     CloseWindow();
+#endif
+
     return 0;
 }
