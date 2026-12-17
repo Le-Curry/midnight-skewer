@@ -2,3 +2,5 @@
 *.dll
 screenshot*.png
 main_v*.cpp
+releases/
+*.zip
